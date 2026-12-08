@@ -42,8 +42,8 @@ class HoverEnv(gym.Env):
             raise ValueError("control_freq must be a positive divisor of 240")
         if not math.isfinite(episode_seconds) or episode_seconds <= 0:
             raise ValueError("episode_seconds must be finite and positive")
-        if randomization not in ("none", "easy", "small"):
-            raise ValueError("randomization must be none, easy or small")
+        if randomization not in ("none", "easy", "small", "hard"):
+            raise ValueError("randomization must be none, easy, small or hard")
         self.render_mode = render_mode
         self.control_freq = control_freq
         self.dt = 1 / control_freq
@@ -61,7 +61,7 @@ class HoverEnv(gym.Env):
             initial_xyzs=self.target[None, :],
             physics=Physics.PYB,
             pyb_freq=240,
-            ctrl_freq=control_freq,
+            ctrl_freq=self._sim_frequency(),
             gui=render_mode == "human",
             record=False,
             obstacles=False,
@@ -79,6 +79,8 @@ class HoverEnv(gym.Env):
         self.steps = 0
         self._done = True
         self._recent = deque(maxlen=control_freq)
+        self.min_altitude, self.max_altitude = 0.15, 2.5
+        self.max_target_error, self.max_tilt = 1.5, np.pi / 3
 
     def action_to_wrench(self, action: np.ndarray) -> np.ndarray:
         action = np.asarray(action, dtype=float)
@@ -112,6 +114,7 @@ class HoverEnv(gym.Env):
             "none": (0.0, 0.0, 0.0, 0.0),
             "easy": (0.04, 0.03, 3.0, 0.05),
             "small": (0.10, 0.10, 8.0, 0.20),
+            "hard": (0.16, 0.20, 12.0, 0.35),
         }[self.randomization]
         position, velocity, angle_deg, omega = amplitude
         initial = {
@@ -162,7 +165,7 @@ class HoverEnv(gym.Env):
         if self._done:
             raise RuntimeError("reset() is required before stepping a finished episode")
         allocation = self.allocator.allocate(wrench)
-        raw, *_ = self.sim.step(allocation.rpm[None, :])
+        raw = self._step_motors(allocation.rpm)
         self.steps += 1
         invalid = not np.isfinite(raw).all()
         if not invalid:
@@ -170,6 +173,38 @@ class HoverEnv(gym.Env):
         # On simulator failure return the last finite state with explicit termination.
         rotation = np.array(p.getMatrixFromQuaternion(self.state[3:7])).reshape(3, 3)
         omega = rotation.T @ self.state[13:16]
+        reward, terminated, truncated, task_info = self._task_transition(
+            rotation, omega, invalid, action, allocation
+        )
+        self._done = terminated or truncated
+        applied = cf2x_wrench(self.state[16:20], self.rotor_positions, self.sim.KF, self.sim.KM)
+        self.previous_action = np.clip(action, -1, 1).copy()
+        info = {
+            "state": self.state.copy(),
+            "omega_body": omega,
+            "requested_wrench": np.asarray(wrench).copy(),
+            "achieved_wrench": applied,
+            "commanded_rpm": allocation.rpm.copy(),
+            "wrench_error": applied - wrench,
+            "allocation_limited": allocation.limited,
+            "torque_scale": allocation.torque_scale,
+            "saturated_motors": allocation.saturated_motors,
+            "invalid_state": invalid,
+            **task_info,
+        }
+        if self.render_mode == "human":
+            self.render()
+        return self._observation(), float(reward), bool(terminated), bool(truncated), info
+
+    def _sim_frequency(self):
+        return self.control_freq
+
+    def _step_motors(self, rpm):
+        raw, *_ = self.sim.step(rpm[None, :])
+        return raw
+
+    def _task_transition(self, rotation, omega, invalid, action, allocation):
+        """Hover reward/status hook; subclasses can define another task on the same physics."""
         error = self.state[:3] - self.target
         attitude_cost = float((3 - np.trace(rotation)) / 2)
         costs = {
@@ -182,26 +217,11 @@ class HoverEnv(gym.Env):
         }
         reward = (1 - sum(costs.values())) * self.dt
         tilt = float(np.arccos(np.clip(rotation[2, 2], -1, 1)))
-        reason = None
-        if invalid:
-            reason = "non_finite_state"
-        elif self.state[2] < 0.15 or self.state[2] > 2.5:
-            reason = "unsafe_altitude"
-        elif np.linalg.norm(error) > 1.5:
-            reason = "position_limit"
-        elif tilt > np.pi / 3:
-            reason = "attitude_limit"
-        elif p.getContactPoints(
-            int(self.sim.getDroneIds()[0]),
-            self.sim.PLANE_ID,
-            physicsClientId=self.sim.getPyBulletClient(),
-        ):
-            reason = "ground_contact"
+        reason = self._failure_reason(error, tilt, invalid)
         terminated = reason is not None
         truncated = self.steps >= self.max_steps and not terminated
         if terminated:
             reward -= 2.0
-        self._done = terminated or truncated
         self._recent.append(
             [
                 error @ error,
@@ -221,28 +241,36 @@ class HoverEnv(gym.Env):
             and recent[:, 3].max() < np.deg2rad(10)
             and recent[:, 4].max() < np.deg2rad(20)
         )
-        applied = cf2x_wrench(self.state[16:20], self.rotor_positions, self.sim.KF, self.sim.KM)
-        self.previous_action = np.clip(action, -1, 1).copy()
-        info = {
-            "state": self.state.copy(),
-            "omega_body": omega,
-            "tilt_rad": tilt,
-            "position_error_m": float(np.linalg.norm(error)),
-            "is_success": success,
-            "termination_reason": reason or ("time_limit" if truncated else None),
-            "requested_wrench": np.asarray(wrench).copy(),
-            "achieved_wrench": applied,
-            "commanded_rpm": allocation.rpm.copy(),
-            "wrench_error": applied - wrench,
-            "allocation_limited": allocation.limited,
-            "torque_scale": allocation.torque_scale,
-            "saturated_motors": allocation.saturated_motors,
-            "reward_costs": costs,
-            "invalid_state": invalid,
-        }
-        if self.render_mode == "human":
-            self.render()
-        return self._observation(), float(reward), bool(terminated), bool(truncated), info
+        return (
+            reward,
+            terminated,
+            truncated,
+            {
+                "tilt_rad": tilt,
+                "position_error_m": float(np.linalg.norm(error)),
+                "is_success": success,
+                "termination_reason": reason or ("time_limit" if truncated else None),
+                "reward_costs": costs,
+            },
+        )
+
+    def _failure_reason(self, error, tilt, invalid):
+        reason = None
+        if invalid:
+            reason = "non_finite_state"
+        elif self.state[2] < self.min_altitude or self.state[2] > self.max_altitude:
+            reason = "unsafe_altitude"
+        elif np.linalg.norm(error) > self.max_target_error:
+            reason = "position_limit"
+        elif tilt > self.max_tilt:
+            reason = "attitude_limit"
+        elif p.getContactPoints(
+            int(self.sim.getDroneIds()[0]),
+            self.sim.PLANE_ID,
+            physicsClientId=self.sim.getPyBulletClient(),
+        ):
+            reason = "ground_contact"
+        return reason
 
     def render(self):
         if self.render_mode == "human":

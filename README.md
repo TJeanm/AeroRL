@@ -85,8 +85,13 @@ This project is inspired by research on autonomous drone racing and learning-bas
 
 AeroRL is not intended to reproduce one specific paper. Instead, it uses these works as guidance for a smaller experimental project focused on quadrotor control and reinforcement learning.
 
-Status
+## Status and roadmap
 
-Early development.
-
-Initial work focuses on understanding the quadrotor control interface and validating the simulation environment before reinforcement learning training.
+| Milestone | Evidence |
+|---|---|
+| Crazyflie fundamentals and motor allocation | Installed-model dynamics, motor geometry and saturation checked in PyBullet. [Fundamentals](docs/drone_fundamentals.md), [motor allocation](docs/motor_allocation.md) |
+| PPO hover | A trained checkpoint settled on 20/20 held-out eight-second cases with small reset perturbations. [Hover experiments](docs/rl_hover.md) |
+| PPO single waypoint | The selected fine-tuned model and the unmodified hover policy both completed 50/50 medium cases. On harder cases the scores were 40/50 and 47/50. [Waypoint experiments](docs/rl_waypoint.md) |
+| Consecutive waypoints | Stop-and-go and fly-through modes, regression tests and smoke training. Existing policies completed a nominal straight sequence in lightweight evaluation. [Sequential waypoints](docs/rl_sequential_waypoint.md) |
+| Ordered gate racing | Physics-tick crossing/contact checks, fixed and randomized courses, laps, checkpoint transfer and robustness tools. Coverage includes automated checks, training smoke runs and a short single-gate GUI check. [Racing](docs/rl_racing.md), [tracks](docs/racing_tracks.md) |
+| Next experiments | Measure sequential reliability, train a single wide gate, then promote validated policies through the track stages. Racing performance from trained policies remains to be established. [Validation plan](docs/racing_validation_plan.md) |
